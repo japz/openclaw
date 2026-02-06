@@ -1,0 +1,97 @@
+{
+  "id": "voice-realtime",
+  "uiHints": {
+    "enabled": {
+      "label": "Enable Voice Realtime"
+    },
+    "openaiApiKey": {
+      "label": "OpenAI API Key",
+      "sensitive": true
+    },
+    "model": {
+      "label": "Realtime Model",
+      "advanced": true
+    },
+    "voice": {
+      "label": "Voice"
+    },
+    "instructions": {
+      "label": "System Instructions"
+    },
+    "path": {
+      "label": "WebSocket Path",
+      "advanced": true
+    },
+    "authToken": {
+      "label": "Auth Token",
+      "sensitive": true
+    },
+    "sampleRate": {
+      "label": "PBX Sample Rate (Hz)",
+      "advanced": true
+    },
+    "port": {
+      "label": "Listen Port",
+      "advanced": true
+    },
+    "greeting": {
+      "label": "Greeting Text"
+    },
+    "silenceDurationMs": {
+      "label": "Silence Duration (ms)",
+      "advanced": true
+    },
+    "vadThreshold": {
+      "label": "VAD Threshold",
+      "advanced": true
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean"
+      },
+      "openaiApiKey": {
+        "type": "string"
+      },
+      "model": {
+        "type": "string"
+      },
+      "voice": {
+        "type": "string"
+      },
+      "instructions": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "authToken": {
+        "type": "string"
+      },
+      "sampleRate": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "port": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      },
+      "greeting": {
+        "type": "string"
+      },
+      "silenceDurationMs": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "vadThreshold": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    }
+  }
+}

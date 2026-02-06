@@ -1,0 +1,18 @@
+{
+  "name": "@openclaw/voice-realtime",
+  "version": "2026.2.6",
+  "description": "OpenClaw voice-realtime plugin – GPT-4o speech-to-speech via OpenAI Realtime API",
+  "type": "module",
+  "dependencies": {
+    "ws": "^8.19.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "openclaw": "workspace:*"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
