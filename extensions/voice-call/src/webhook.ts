@@ -3,10 +3,12 @@ import http from "node:http";
 import { URL } from "node:url";
 import type { VoiceCallConfig } from "./config.js";
 import type { CoreConfig } from "./core-bridge.js";
+import type { DirectStreamConfig, DirectStreamHandler } from "./direct-stream.js";
 import type { CallManager } from "./manager.js";
 import type { MediaStreamConfig } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
 import type { TwilioProvider } from "./providers/twilio.js";
+import type { TelephonyTtsProvider } from "./telephony-tts.js";
 import type { NormalizedEvent, WebhookContext } from "./types.js";
 import { MediaStreamHandler } from "./media-stream.js";
 import { OpenAIRealtimeSTTProvider } from "./providers/stt-openai-realtime.js";
@@ -26,6 +28,10 @@ export class VoiceCallWebhookServer {
 
   /** Media stream handler for bidirectional audio (when streaming enabled) */
   private mediaStreamHandler: MediaStreamHandler | null = null;
+  /** Direct PCM stream handler (when direct stream enabled) */
+  private directStreamHandler: DirectStreamHandler | null = null;
+  /** Calls where the greeting has finished sending (barge-in safe) */
+  private greetingSent = new Set<string>();
 
   constructor(
     config: VoiceCallConfig,
@@ -49,6 +55,149 @@ export class VoiceCallWebhookServer {
    */
   getMediaStreamHandler(): MediaStreamHandler | null {
     return this.mediaStreamHandler;
+  }
+
+  /**
+   * Get the direct stream handler (for wiring TTS in runtime).
+   */
+  getDirectStreamHandler(): DirectStreamHandler | null {
+    return this.directStreamHandler;
+  }
+
+  /**
+   * Initialize the direct stream handler with a TTS provider.
+   * Called from runtime.ts after TTS provider is created.
+   */
+  async initializeDirectStream(ttsProvider: TelephonyTtsProvider): Promise<void> {
+    const apiKey =
+      this.config.direct?.openaiApiKey ||
+      this.config.streaming?.openaiApiKey ||
+      process.env.OPENAI_API_KEY;
+
+    if (!apiKey) {
+      console.warn("[voice-call] Direct stream enabled but no OpenAI API key found");
+      return;
+    }
+
+    const sttProvider = new OpenAIRealtimeSTTProvider({
+      apiKey,
+      model: this.config.direct?.sttModel,
+      silenceDurationMs: this.config.direct?.silenceDurationMs,
+      vadThreshold: this.config.direct?.vadThreshold,
+      audioFormat: "pcm16",
+    });
+
+    const { DirectStreamHandler: DirectStreamHandlerClass } = await import("./direct-stream.js");
+
+    const directConfig: DirectStreamConfig = {
+      sttProvider,
+      ttsProvider,
+      inputSampleRate: this.config.direct?.sampleRate || 16000,
+      authToken: this.config.direct?.authToken,
+      onTranscript: (callId, transcript) => {
+        console.log(`[voice-call] Direct transcript for ${callId}: ${transcript}`);
+
+        // Clear TTS queue on barge-in (only after greeting)
+        if (this.greetingSent.has(callId)) {
+          this.directStreamHandler?.clearTtsQueue(callId);
+        }
+
+        // Look up our internal call by the direct-stream callId (which is the providerCallId)
+        const call = this.manager.getCallByProviderCallId(callId);
+        if (!call) {
+          console.warn(`[voice-call] No active call found for direct stream: ${callId}`);
+          return;
+        }
+
+        // Create a speech event and process it through the manager
+        const event: NormalizedEvent = {
+          id: `direct-transcript-${Date.now()}`,
+          type: "call.speech",
+          callId: call.callId,
+          providerCallId: callId,
+          timestamp: Date.now(),
+          transcript,
+          isFinal: true,
+        };
+        this.manager.processEvent(event);
+
+        // Auto-respond (direct stream calls are always conversation mode)
+        this.handleInboundResponse(call.callId, transcript).catch((err) => {
+          console.warn(`[voice-call] Failed to auto-respond:`, err);
+        });
+      },
+      onSpeechStart: (callId) => {
+        // Only barge-in after greeting has been sent
+        if (this.greetingSent.has(callId)) {
+          this.directStreamHandler?.clearTtsQueue(callId);
+        }
+      },
+      onPartialTranscript: (callId, partial) => {
+        console.log(`[voice-call] Direct partial for ${callId}: ${partial}`);
+      },
+      onConnect: (callId, { from, to } = {}) => {
+        console.log(`[voice-call] Direct stream connected: ${callId} (from: ${from ?? "unknown"}, to: ${to ?? "unknown"})`);
+
+        // Create an inbound call record via processEvent
+        const event: NormalizedEvent = {
+          id: `direct-connect-${Date.now()}`,
+          type: "call.initiated",
+          callId,
+          providerCallId: callId,
+          timestamp: Date.now(),
+          direction: "inbound",
+          from: from || "direct-stream",
+          to: to || "agent",
+        };
+        this.manager.processEvent(event);
+
+        // Simulate "answered" so the call goes active
+        const answeredEvent: NormalizedEvent = {
+          id: `direct-answered-${Date.now()}`,
+          type: "call.answered",
+          callId,
+          providerCallId: callId,
+          timestamp: Date.now(),
+        };
+        this.manager.processEvent(answeredEvent);
+
+        // Speak greeting after a short delay for setup
+        const greeting = this.config.direct?.greeting || this.config.inboundGreeting;
+        if (greeting && this.directStreamHandler) {
+          const handler = this.directStreamHandler;
+          setTimeout(() => {
+            handler.speakToCall(callId, greeting).then(() => {
+              this.greetingSent.add(callId);
+            }).catch((err) => {
+              console.warn(`[voice-call] Failed to speak greeting:`, err);
+              this.greetingSent.add(callId); // enable barge-in even if greeting fails
+            });
+          }, 500);
+        } else {
+          this.greetingSent.add(callId);
+        }
+      },
+      onDisconnect: (callId) => {
+        console.log(`[voice-call] Direct stream disconnected: ${callId}`);
+        this.greetingSent.delete(callId);
+
+        const call = this.manager.getCallByProviderCallId(callId);
+        if (call) {
+          const event: NormalizedEvent = {
+            id: `direct-ended-${Date.now()}`,
+            type: "call.ended",
+            callId: call.callId,
+            providerCallId: callId,
+            timestamp: Date.now(),
+            reason: "hangup-user",
+          };
+          this.manager.processEvent(event);
+        }
+      },
+    };
+
+    this.directStreamHandler = new DirectStreamHandlerClass(directConfig);
+    console.log("[voice-call] Direct PCM stream initialized");
   }
 
   /**
@@ -172,14 +321,20 @@ export class VoiceCallWebhookServer {
         });
       });
 
-      // Handle WebSocket upgrades for media streams
-      if (this.mediaStreamHandler) {
+      // Handle WebSocket upgrades for media streams and direct streams.
+      // Register the upgrade handler if either feature is enabled in config
+      // (directStreamHandler is initialized after start(), so check config not instance).
+      const directPath = this.config.direct?.path || "/voice/direct";
+      if (this.mediaStreamHandler || this.config.direct?.enabled) {
         this.server.on("upgrade", (request, socket, head) => {
           const url = new URL(request.url || "/", `http://${request.headers.host}`);
 
-          if (url.pathname === streamPath) {
+          if (url.pathname === streamPath && this.mediaStreamHandler) {
             console.log("[voice-call] WebSocket upgrade for media stream");
-            this.mediaStreamHandler?.handleUpgrade(request, socket, head);
+            this.mediaStreamHandler.handleUpgrade(request, socket, head);
+          } else if (url.pathname === directPath && this.directStreamHandler) {
+            console.log("[voice-call] WebSocket upgrade for direct PCM stream");
+            this.directStreamHandler.handleUpgrade(request, socket, head);
           } else {
             socket.destroy();
           }
@@ -193,6 +348,9 @@ export class VoiceCallWebhookServer {
         console.log(`[voice-call] Webhook server listening on ${url}`);
         if (this.mediaStreamHandler) {
           console.log(`[voice-call] Media stream WebSocket on ws://${bind}:${port}${streamPath}`);
+        }
+        if (this.directStreamHandler) {
+          console.log(`[voice-call] Direct PCM stream WebSocket on ws://${bind}:${port}${directPath}`);
         }
         resolve(url);
       });
@@ -354,7 +512,18 @@ export class VoiceCallWebhookServer {
 
       if (result.text) {
         console.log(`[voice-call] AI response: "${result.text}"`);
-        await this.manager.speak(callId, result.text);
+
+        // Route TTS through direct stream handler if this is a direct stream call
+        if (
+          call.providerCallId &&
+          this.directStreamHandler?.getSessionByCallId(call.providerCallId)
+        ) {
+          await this.directStreamHandler.speakToCall(call.providerCallId, result.text);
+          // Update transcript in manager
+          this.manager.addBotTranscript(callId, result.text);
+        } else {
+          await this.manager.speak(callId, result.text);
+        }
       }
     } catch (err) {
       console.error(`[voice-call] Auto-response error:`, err);
